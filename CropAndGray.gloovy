@@ -1,0 +1,220 @@
+import qupath.lib.regions.RegionRequest                 // ROI領域を元画像から取得する
+import qupath.imagej.tools.IJTools                      // QuPath画像をImageJ ImagePlusへ変換する
+import qupath.lib.images.servers.ImageServerProvider    // 保存した画像をQuPathのImageServerとして開く
+import ij.IJ                                            // TIFF保存などのImageJ基本機能
+import ij.ImagePlus                                     // ImageJ画像オブジェクト
+import ij.process.FloatProcessor                        // float画像を作る
+import ij.process.ShortProcessor                        // 16-bit画像を作る
+import ij.process.ByteProcessor                         // 8-bit画像を作る
+import java.awt.image.BufferedImage                     // QuPathの標準画像型
+import java.io.File                                     // ファイル名処理用
+
+def LUMA_R = 0.299f                                     // LUMAのR重み
+def LUMA_G = 0.587f                                     // LUMAのG重み
+def LUMA_B = 0.114f                                     // LUMAのB重み
+
+def imageData = getCurrentImageData()                   // 現在開いている画像データ
+if (imageData == null) {
+    print "画像が開かれていません"
+    return
+}
+
+def server = imageData.getServer()                      // 元画像サーバー
+def annotation = getSelectedObject()                    // 現在選択されているオブジェクト
+
+if (annotation == null || !annotation.isAnnotation()) { // Annotationが1つ選択されているか確認
+    print "Annotationを1つ選択してください"
+    return
+}
+
+def roi = annotation.getROI()                           // AnnotationのROIを取得
+if (roi == null) {
+    print "ROIが取得できませんでした"
+    return
+}
+
+def baseName = getCurrentImageNameWithoutExtension()    // 現在画像の拡張子なしファイル名
+if (baseName == null || baseName.trim().isEmpty()) {
+    baseName = "image"                                  // 取得できない場合の保険
+}
+
+def outOriginal = buildFilePath(PROJECT_BASE_DIR, baseName + "_crop.tif")       // 元データcrop保存先
+def outGray     = buildFilePath(PROJECT_BASE_DIR, baseName + "_cropGray.tif")   // gray画像保存先
+
+def request = RegionRequest.createInstance(
+        server.getPath(),                               // 元画像への参照
+        1.0,                                            // 元解像度でcrop
+        roi                                             // 切り出すROI
+)
+
+def imp = IJTools.convertToImagePlus(server, request).getImage()  // ROI領域をImagePlusへ変換
+if (imp == null) {
+    print "cropに失敗しました"
+    return
+}
+
+IJ.saveAsTiff(imp, outOriginal)                         // 元データ版を保存
+print "Saved original: " + outOriginal
+
+def nChannels = imp.getNChannels()                      // チャンネル数
+def nSlices   = imp.getNSlices()                        // Z数
+def nFrames   = imp.getNFrames()                        // T数
+def width     = imp.getWidth()                          // 画像幅
+def height    = imp.getHeight()                         // 画像高さ
+def bitDepth  = imp.getBitDepth()                       // bit深度
+
+print "Image title     : " + imp.getTitle()
+print "Bit depth       : " + bitDepth
+print "Channels        : " + nChannels
+print "Slices (Z)      : " + nSlices
+print "Frames (T)      : " + nFrames
+print "Width           : " + width
+print "Height          : " + height
+
+if (nChannels == 1) {                                   // 1ch画像ならgray版はoriginalと同じ
+    IJ.saveAsTiff(imp, outGray)
+    print "Single-channel imageなので gray版も同じ内容で保存しました"
+    print "Saved gray: " + outGray
+} else {
+    if (nSlices > 1 || nFrames > 1) {                   // 現段階ではZ/T先頭平面のみ使用
+        print "注意: 現在は multi-channel + Z/T の場合、最初の Z/T 平面のみを処理します"
+    }
+
+    def stack = imp.getStack()                          // ImageJスタックを取得
+    def fps = []                                        // 各チャンネルのFloatProcessorを入れる
+
+    for (int c = 1; c <= nChannels; c++) {
+        int index = imp.getStackIndex(c, 1, 1)         // c番目, z=1, t=1 の平面
+        def ip = stack.getProcessor(index).convertToFloat()  // 演算用にfloatへ変換
+        fps << ip
+    }
+
+    float[] out = new float[width * height]             // LUMA計算後の出力配列
+
+    if (nChannels == 3) {                               // 3chならLUMA変換
+        def fpR = fps[0]                                // 1ch目をRとして扱う
+        def fpG = fps[1]                                // 2ch目をGとして扱う
+        def fpB = fps[2]                                // 3ch目をBとして扱う
+
+        for (int i = 0; i < width * height; i++) {
+            out[i] = LUMA_R * fpR.getf(i) + LUMA_G * fpG.getf(i) + LUMA_B * fpB.getf(i)  // LUMA重み付き和
+        }
+        print "Gray conversion: LUMA"
+    } else {                                            // 3ch以外は暫定的に平均へフォールバック
+        for (int i = 0; i < width * height; i++) {
+            float sum = 0f
+            for (def fp : fps) {
+                sum += fp.getf(i)
+            }
+            out[i] = sum / nChannels
+        }
+        print "注意: LUMAは3ch前提なので、今回は平均化でgray画像を作成しました"
+    }
+
+    ImagePlus grayImp                                   // 保存用gray画像
+
+    if (bitDepth <= 8) {                                // 8-bit入力なら8-bitへ戻す
+        byte[] pix = new byte[width * height]
+        for (int i = 0; i < out.length; i++) {
+            int v = Math.round(out[i])                  // float → 整数丸め
+            if (v < 0) v = 0                            // 下限クリップ
+            if (v > 255) v = 255                        // 上限クリップ
+            pix[i] = (byte)(v & 0xff)
+        }
+        grayImp = new ImagePlus(baseName + "_cropGray", new ByteProcessor(width, height, pix))
+    } else if (bitDepth <= 16) {                        // 16-bit入力なら16-bitへ戻す
+        short[] pix = new short[width * height]
+        for (int i = 0; i < out.length; i++) {
+            int v = Math.round(out[i])                  // float → 整数丸め
+            if (v < 0) v = 0                            // 下限クリップ
+            if (v > 65535) v = 65535                    // 上限クリップ
+            pix[i] = (short)(v & 0xffff)
+        }
+        grayImp = new ImagePlus(baseName + "_cropGray", new ShortProcessor(width, height, pix, null))
+    } else {                                            // 32-bit系はfloatのまま保存
+        grayImp = new ImagePlus(baseName + "_cropGray", new FloatProcessor(width, height, out))
+    }
+
+    IJ.saveAsTiff(grayImp, outGray)                     // gray版を保存
+    print "Saved gray: " + outGray
+}
+
+// ------------------------------
+// 保存後、プロジェクトに同名画像が無ければ追加
+// ------------------------------
+def project = getProject()                              // 現在のQuPathプロジェクト
+if (project == null) {
+    print "Projectが開かれていないため、自動追加はスキップしました"
+    print "Done."
+    return
+}
+
+// 拡張子を除いたファイル名で重複判定する関数
+def stem = { String path ->
+    return new File(path).getName().replaceFirst(/\.[^.]+$/, "")
+}
+
+def existingNames = project.getImageList().collect { entry ->
+    def name = entry.getOriginalImageName()             // 元の画像名を取得
+    return name == null ? null : name.replaceFirst(/\.[^.]+$/, "")
+}.findAll { it != null }
+
+def targets = [outOriginal, outGray]                    // 今回保存した2ファイル
+
+for (def path : targets) {
+    def newName = stem(path)                            // 保存ファイル名の拡張子なし部分
+
+    if (existingNames.contains(newName)) {              // 同名が既にあるなら追加しない
+        print "Project already contains: " + newName + "  -> skip"
+        continue
+    }
+    try {
+        def importedServer = ImageServerProvider.buildServer(path, BufferedImage.class)   // 保存画像をQuPathで開く
+        def builder = importedServer.getBuilder()                                          // project.addImage用builderを取得
+
+        if (builder == null) {
+            print "Builderを取得できなかったため追加できませんでした: " + path
+            continue
+        }
+
+        def entry = project.addImage(builder)                                              // プロジェクトへ追加
+        if (entry == null) {
+            print "addImage returned null: " + path
+            continue
+        }
+
+        def displayName = new File(path).getName().replaceFirst(/\\.[^.]+$/, "")          // 拡張子なしファイル名
+        print "entry before rename      : " + entry
+        print "entry image name         : " + entry.getImageName()
+        print "entry original name      : " + entry.getOriginalImageName()
+
+        entry.setImageName(displayName)                                                    // プロジェクト表示名を明示的に設定
+
+        print "entry image name after   : " + entry.getImageName()
+
+        project.syncChanges()                                                              // プロジェクト保存
+
+        def qupath = getQuPath()                                                           // GUI本体を取得
+        if (qupath != null) {
+            qupath.refreshProject()                                                        // Projectパネル表示更新
+            print "Project browser refreshed"
+        }
+
+        print "Added to project: " + displayName
+
+    } catch (Exception e) {
+        print "Project追加に失敗: " + path
+        e.printStackTrace()
+    }
+   
+}
+ // GUI表示更新
+    def qupath = getQuPath()
+    if (qupath != null) {
+        qupath.refreshProject()
+        print "Project browser refreshed"
+    }
+    
+project.syncChanges()                                    // プロジェクト変更を保存
+print "Project synced"
+print "Done."
